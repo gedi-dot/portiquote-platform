@@ -2,11 +2,18 @@
 export const SITE_NAME =
   process.env.NEXT_PUBLIC_SITE_NAME ?? "PortiQuote";
 
-// The registered entity, for the footer, terms and privacy. Kept separate
-// from SITE_NAME because "PortiQuote Logistics" in every page title spends
-// 20 characters of a ~60 character budget on the brand before Google has
-// seen a single word about the page.
-export const SITE_LEGAL_NAME = "PortiQuote Logistics";
+// The registered entity, for the footer, terms and privacy. The business is
+// registered as GassDi Caravan; the platform trades as PortiQuote. They stay
+// separate for two reasons. Terms bind a legal person, and "PortiQuote
+// Logistics" is not one — nothing by that name is registered, so naming it
+// here left the terms naming a company that does not exist. And the Paybill is
+// issued against the registration, so this is also the name Safaricom shows in
+// the M-Pesa prompt and confirmation SMS.
+//
+// SITE_NAME stays the short brand: it drives every page title, and the full
+// registered name there would spend 20 characters of a ~60 character budget
+// before Google sees a word about the page.
+export const SITE_LEGAL_NAME = "GassDi Caravan";
 
 // The site's canonical public address, and the only value here baked in at
 // build time. Canonical and Open Graph URLs are written into statically
