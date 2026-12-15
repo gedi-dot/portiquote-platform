@@ -1,0 +1,141 @@
+name: Release to production
+
+# One button. No version to type, no commit to pick.
+#
+# Takes whatever is on main now, works out the next version from the tags that
+# already exist, re-tags that commit's image as production and deploys it.
+#
+# This is deliberately NOT a second way to build. It refuses unless main's head
+# already has an image, and only the `Release` workflow's push-to-main run
+# creates one — so production can still only ever run a build that staging has
+# run. The guard is the same one `Release`'s promote job uses.
+#
+# Why it exists next to `Release`'s tag trigger, which still works unchanged:
+# releasing by tag means remembering the last version and typing the next one
+# exactly. A typo is caught late and unhelpfully — the server's sudo rule
+# matches only v<x>.<y>.<z>, so a malformed tag is refused on srv1 rather than
+# here, after the image has already been re-tagged.
+#
+# The promote and deploy steps below are copied from `Release` rather than
+# shared. That is a deliberate trade: a reusable workflow would remove the
+# duplication but means editing the file that staging depends on, and this one
+# is meant to be additive — if it is wrong, nothing else stops working and the
+# releases page still releases.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Which part of the version to raise"
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  DEPLOY_HOST: 158.220.113.77
+  DEPLOY_USER: deploy-portiquote
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # creates the version tag
+      packages: write   # re-tags the image
+    environment:
+      name: production
+      url: https://portiquote.com
+    # Shares deploy-production with `Release`, so a tag push and a button press
+    # cannot deploy over each other. Never cancelled: portiquote-deploy holds a
+    # per-environment lock on the server and a half-cancelled deploy leaves it
+    # rolling itself back.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          # Every tag, or the next version is computed from an incomplete list
+          # and collides with one that already exists.
+          fetch-depth: 0
+
+      - name: Work out the next version
+        id: version
+        run: |
+          set -euo pipefail
+          LATEST=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -1)
+          LATEST="${LATEST:-v0.0.0}"
+          IFS=. read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
+          case "${{ inputs.bump }}" in
+            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            patch) PATCH=$((PATCH + 1)) ;;
+          esac
+          NEXT="v${MAJOR}.${MINOR}.${PATCH}"
+
+          if git rev-parse -q --verify "refs/tags/${NEXT}" > /dev/null; then
+            echo "::error::${NEXT} already exists. Someone released by hand; re-run this."
+            exit 1
+          fi
+
+          echo "version=${NEXT}" >> "$GITHUB_OUTPUT"
+          echo "Releasing $(git rev-parse --short HEAD) as ${NEXT} (previous: ${LATEST})"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Re-tag main's image as ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          SRC="${IMAGE}:sha-$(git rev-parse HEAD)"
+          DST="${IMAGE}:${{ steps.version.outputs.version }}"
+
+          # Refuse rather than quietly build something untested: no image means
+          # main's head never completed a staging build.
+          if ! docker buildx imagetools inspect "$SRC" > /dev/null 2>&1; then
+            echo "::error::No image for ${SRC}. Wait for main's build to finish, then run this again."
+            exit 1
+          fi
+
+          docker buildx imagetools create --tag "$DST" "$SRC"
+
+      - name: Tag the commit
+        run: |
+          set -euo pipefail
+          git tag "${{ steps.version.outputs.version }}"
+          git push origin "${{ steps.version.outputs.version }}"
+
+      - name: Deploy
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
+            echo "::error::DEPLOY_SSH_KEY or DEPLOY_KNOWN_HOSTS is not set. Deploy by hand on srv1: sudo portiquote-deploy production ${VERSION}"
+            exit 1
+          fi
+
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY"     > ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
+
+          echo "Deploying ${VERSION} to production"
+          ssh -i ~/.ssh/deploy_key \
+              -o BatchMode=yes -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
+              -o ServerAliveInterval=30 \
+              "${DEPLOY_USER}@${DEPLOY_HOST}" "production ${VERSION}"
+
+          echo "### Live on production: \`${VERSION}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
