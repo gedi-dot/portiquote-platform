@@ -33,7 +33,7 @@ on:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
-  DEPLOY_HOST: 158.220.113.77
+  DEPLOY_HOST: 62.171.130.121
   DEPLOY_USER: deploy-portiquote
 
 jobs:
@@ -113,26 +113,29 @@ jobs:
       - name: Deploy
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          if [ -z "$SSH_KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
-            echo "::error::DEPLOY_SSH_KEY or DEPLOY_KNOWN_HOSTS is not set. Deploy by hand on srv1: sudo portiquote-deploy production ${VERSION}"
+          if [ -z "$SSH_KEY" ]; then
+            echo "::error::DEPLOY_SSH_KEY is not set."
             exit 1
           fi
 
+          DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          REF="@${DIGEST}"
+
           install -d -m 700 ~/.ssh
-          printf '%s\n' "$SSH_KEY"     > ~/.ssh/deploy_key
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' '62.171.130.121 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDWxVj0ofX1yR4ziwCcc2RIWhKSpHpIRkRYGSn0hGKvL' > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
 
-          echo "Deploying ${VERSION} to production"
-          ssh -i ~/.ssh/deploy_key \
+          echo "Deploying ${VERSION} (${REF}) to production on ${DEPLOY_HOST}"
+          printf '%s\n' "$GHCR_TOKEN" | ssh -i ~/.ssh/deploy_key \
               -o BatchMode=yes -o IdentitiesOnly=yes \
               -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
               -o ServerAliveInterval=30 \
-              "${DEPLOY_USER}@${DEPLOY_HOST}" "production ${VERSION}"
+              "${DEPLOY_USER}@${DEPLOY_HOST}" "production ${REF}"
 
           echo "### Live on production: \`${VERSION}\`" >> "$GITHUB_STEP_SUMMARY"
 
